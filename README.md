@@ -1,13 +1,5 @@
-# yuai-swift
+# yuai-source-swift
 
-Native **macOS** & **iOS** SwiftUI driver and `yuai-codegen-swift` plugin for [Yuai](https://github.com/yuai-design/yuai).
+Swift VM host runtime (`YuaiHost`, `YuaiSource`, `YuaiNode`) via `libyuai` C FFI and the `yuai-codegen-swift` ContractSpec codegen plugin for [Yuai](https://github.com/yuai-design/yuai).
 
-## Usage
-
-```sh
-# Generate Swift Codable structs & Provider protocols
-yuai codegen app.yuai --plugin ./bin/yuai-codegen-swift
-
-# Build macOS & iOS Simulator demo apps
-./build.sh
-```
+Zero SwiftUI dependencies — pair with [`yuai-target-swiftui`](https://github.com/yuai-design/yuai-target-swiftui) for native macOS/iOS rendering.
