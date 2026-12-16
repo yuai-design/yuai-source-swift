@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout yuai-source-swift
+        uses: actions/checkout@v4
+        with:
+          path: yuai-source-swift
+
+      - name: Checkout yuai
+        uses: actions/checkout@v4
+        with:
+          repository: yuai-design/yuai
+          path: yuai
+
+      - name: Build libyuai
+        run: cargo build --release --manifest-path yuai/Cargo.toml
+
+      - name: Run Swift smoke test
+        working-directory: yuai-source-swift
+        env:
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/yuai/target/release
+        run: |
+          swiftc -import-objc-header ../yuai/include/yuai.h \
+            Sources/YuaiSource/YuaiRuntime.swift \
+            Tests/smoke.swift \
+            -L../yuai/target/release -lyuai \
+            -Xlinker -rpath -Xlinker "$PWD/../yuai/target/release" \
+            -o smoke
+          ./smoke
