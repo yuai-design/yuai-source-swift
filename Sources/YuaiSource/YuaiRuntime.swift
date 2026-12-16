@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 /// External data source binding for Swift hosts (mirrors Node.js `createHost` sources).
 public struct YuaiSource {
@@ -7,14 +10,58 @@ public struct YuaiSource {
     public typealias CommandHandler = ([String: Any]) -> Any
 
     public var queries: [String: QueryHandler]
+    public var streams: [String: QueryHandler]
     public var commands: [String: CommandHandler]
 
     public init(
         queries: [String: QueryHandler] = [:],
+        streams: [String: QueryHandler] = [:],
         commands: [String: CommandHandler] = [:]
     ) {
         self.queries = queries
+        self.streams = streams
         self.commands = commands
+    }
+}
+
+/// Server -> Client VM handoff envelope (`yuai-wire/v1`).
+public struct YuaiHandoffEnvelope: Codable, Equatable {
+    public let version: Int
+    public let bundleUrl: String
+    public let bundleHash: String?
+    public let snapshot: String
+    public let bridgeUrl: String
+    public let mode: String
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case bundleUrl = "bundle_url"
+        case bundleHash = "bundle_hash"
+        case snapshot
+        case bridgeUrl = "bridge_url"
+        case mode
+    }
+
+    public init(
+        version: Int = 1,
+        bundleUrl: String,
+        bundleHash: String? = nil,
+        snapshot: String,
+        bridgeUrl: String,
+        mode: String = "hydrate"
+    ) {
+        self.version = version
+        self.bundleUrl = bundleUrl
+        self.bundleHash = bundleHash
+        self.snapshot = snapshot
+        self.bridgeUrl = bridgeUrl
+        self.mode = mode
+    }
+
+    public func toJson() -> String? {
+        let encoder = JSONEncoder()
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -169,6 +216,127 @@ public final class YuaiHost: ObservableObject {
         }
         self.vm = handle
         syncTree()
+    }
+
+    /// `yuai-wire/v1` Server -> Client VM handoff envelope.
+    /// Snapshots the live VM, signs with HMAC-SHA256 when `secret` is provided and CryptoKit is available
+    /// (else base64-encodes the raw snapshot), and returns `YuaiHandoffEnvelope`.
+    public func handoff(
+        secret: Data? = nil,
+        bundleUrl: String,
+        bridgeUrl: String,
+        mode: String = "hydrate",
+        bundleHash: String? = nil
+    ) -> YuaiHandoffEnvelope {
+        let raw = self.snapshot()
+        let payload: Data
+        #if canImport(CryptoKit)
+        if let secret, !secret.isEmpty {
+            let mac = HMAC<SHA256>.authenticationCode(for: raw, using: SymmetricKey(data: secret))
+            var signed = Data(mac)
+            signed.append(raw)
+            payload = signed
+        } else {
+            payload = raw
+        }
+        #else
+        payload = raw
+        #endif
+        return YuaiHandoffEnvelope(
+            version: 1,
+            bundleUrl: bundleUrl,
+            bundleHash: bundleHash,
+            snapshot: payload.base64EncodedString(),
+            bridgeUrl: bridgeUrl,
+            mode: mode
+        )
+    }
+
+    /// `yuai-wire/v1` Source Bridge batch handler (`POST <bridge_url>`).
+    /// Accepts either `[String: Any]` (`{ "requests": [...] }`) or `[[String: Any]]`.
+    /// Returns `[String: Any]` (`{ "responses": [...] }`).
+    public func handleBridgeBatch(_ requestsOrEnvelope: Any) -> [String: Any] {
+        Self.handleBridgeBatch(sources: self.sources, requestsOrEnvelope: requestsOrEnvelope)
+    }
+
+    /// `yuai-wire/v1` Source Bridge JSON handler (`POST <bridge_url>`).
+    public func handleBridgeBatchJson(_ requestJson: String) -> String {
+        guard let data = requestJson.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return "{\"responses\":[]}"
+        }
+        let result = handleBridgeBatch(parsed)
+        guard let outData = try? JSONSerialization.data(withJSONObject: result),
+              let outStr = String(data: outData, encoding: .utf8)
+        else {
+            return "{\"responses\":[]}"
+        }
+        return outStr
+    }
+
+    /// Stateless `yuai-wire/v1` Source Bridge batch handler against registered `YuaiSource`s.
+    public static func handleBridgeBatch(
+        sources: [String: YuaiSource],
+        requestsOrEnvelope: Any
+    ) -> [String: Any] {
+        let requests: [[String: Any]]
+        if let arr = requestsOrEnvelope as? [[String: Any]] {
+            requests = arr
+        } else if let env = requestsOrEnvelope as? [String: Any],
+                  let arr = env["requests"] as? [[String: Any]] {
+            requests = arr
+        } else {
+            requests = []
+        }
+
+        var responses: [[String: Any]] = []
+        for req in requests {
+            guard let op = req["op"] as? String else { continue }
+            if op == "subscribe" || op == "refresh" {
+                let demandId = (req["demand_id"] as? String) ?? ""
+                let sourceName = (req["source"] as? String) ?? ""
+                let queryName = (req["query"] as? String) ?? ""
+                let args = (req["args"] as? [String: Any]) ?? [:]
+                if let fn = sources[sourceName]?.queries[queryName] ?? sources[sourceName]?.streams[queryName] {
+                    responses.append([
+                        "type": "data_result",
+                        "demand_id": demandId,
+                        "ok": true,
+                        "value": fn(args),
+                    ])
+                } else {
+                    responses.append([
+                        "type": "data_result",
+                        "demand_id": demandId,
+                        "ok": false,
+                        "value": "Unbound query \(sourceName).\(queryName)",
+                    ])
+                }
+            } else if op == "command" {
+                let commandId = (req["command_id"] as? Int) ?? 0
+                let sourceName = (req["source"] as? String) ?? ""
+                let commandName = (req["command"] as? String) ?? ""
+                let args = (req["args"] as? [String: Any]) ?? [:]
+                if let fn = sources[sourceName]?.commands[commandName] {
+                    responses.append([
+                        "type": "command_result",
+                        "command_id": commandId,
+                        "ok": true,
+                        "value": fn(args),
+                    ])
+                } else {
+                    responses.append([
+                        "type": "command_result",
+                        "command_id": commandId,
+                        "ok": false,
+                        "value": "Unbound command \(sourceName).\(commandName)",
+                    ])
+                }
+            }
+            // `unsubscribe` produces no wire response.
+        }
+        return ["responses": responses]
     }
 
     public func resolvedStyles(for node: YuaiNode) -> [String: String] {
