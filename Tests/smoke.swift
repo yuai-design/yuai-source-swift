@@ -39,6 +39,7 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
 struct YuaiSwiftSmokeTest {
     static func main() {
         let src = """
+        use generic.*
         source Greeter {
           query greeting(name: String) : String
           command rename(next: String) : Result(String, String) invalidates [greeting]
